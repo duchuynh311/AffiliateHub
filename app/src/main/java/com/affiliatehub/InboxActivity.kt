@@ -78,39 +78,80 @@ class InboxActivity : Activity() {
 
     private fun updateAiButtonLabel() {
         val btn = findViewById<Button>(R.id.btnAiKey)
-        if (GeminiHelper.hasApiKey(this)) {
-            btn.text = "AI ✓"
+        if (LocalVisionModel.isModelReady()) {
+            btn.text = "DINOv2 ✓"
             btn.setTextColor(getColor(R.color.accent))
         } else {
-            btn.text = "Cài AI"
+            btn.text = "Tải AI"
             btn.setTextColor(getColor(R.color.text_secondary))
         }
     }
 
     private fun showAiKeyDialog() {
-        val input = EditText(this).apply {
-            hint = "Dán Gemini API key..."
-            setText(GeminiHelper.getApiKey(this@InboxActivity))
-            setTextColor(getColor(R.color.text_primary))
-            setHintTextColor(getColor(R.color.text_secondary))
-            setPadding(36, 24, 36, 24)
+        val ready = LocalVisionModel.isModelReady()
+        val msg = if (ready) {
+            "Model AI Local DINOv2-base (${LocalVisionModel.getModelSizeMb()} MB) đã sẵn sàng tại /sdcard/AffiliateHub/models/.\n\nChạy 100% offline, không cần API key."
+        } else {
+            "Tải model AI Local mạnh facebook/dinov2-base (~346 MB ONNX) về máy 1 lần để phân loại chính xác cùng sản phẩm dù khác góc chụp.\n\nChạy 100% offline, không cần API key."
         }
-        AlertDialog.Builder(this)
-            .setTitle("Cấu hình Gemini Vision AI")
-            .setMessage("Dùng Gemini 2.0 Flash để đọc ảnh, gom đúng từng sản phẩm và tự đặt tên tiếng Việt. Để trống sẽ dùng bộ so khớp offline.")
-            .setView(input)
-            .setPositiveButton("Lưu & Quét") { _, _ ->
-                GeminiHelper.setApiKey(this, input.text.toString())
-                updateAiButtonLabel()
-                loadAndAnalyze()
-            }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("AI Local (DINOv2-base)")
+            .setMessage(msg)
             .setNegativeButton("Đóng", null)
-            .show()
+
+        if (ready) {
+            builder.setPositiveButton("Quét bằng DINOv2") { _, _ -> loadAndAnalyze() }
+            builder.setNeutralButton("Xóa model") { _, _ ->
+                LocalVisionModel.close()
+                LocalVisionModel.modelFile.delete()
+                updateAiButtonLabel()
+                Toast.makeText(this, "Đã xóa file model", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            builder.setPositiveButton("Tải ngay (~346 MB)") { _, _ ->
+                startModelDownload()
+            }
+        }
+        builder.show()
+    }
+
+    private fun startModelDownload() {
+        tvSubtitle.text = "Đang tải DINOv2-base... 0%"
+        val btn = findViewById<Button>(R.id.btnAiKey)
+        btn.isEnabled = false
+        Toast.makeText(this, "Bắt đầu tải model AI Local (~346 MB)...", Toast.LENGTH_SHORT).show()
+
+        executor.execute {
+            try {
+                LocalVisionModel.downloadModel { pct, downMb, totalMb ->
+                    mainHandler.post {
+                        tvSubtitle.text = if (totalMb > 0) {
+                            "Đang tải DINOv2: $pct% ($downMb/$totalMb MB)"
+                        } else {
+                            "Đang tải DINOv2: $downMb MB"
+                        }
+                    }
+                }
+                mainHandler.post {
+                    btn.isEnabled = true
+                    updateAiButtonLabel()
+                    Toast.makeText(this, "Tải xong DINOv2-base!", Toast.LENGTH_SHORT).show()
+                    loadAndAnalyze()
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    btn.isEnabled = true
+                    tvSubtitle.text = "Tải lỗi: ${e.message}"
+                    Toast.makeText(this, "Lỗi tải model: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     private fun loadAndAnalyze() {
-        val useAi = GeminiHelper.hasApiKey(this)
-        tvSubtitle.text = if (useAi) "Gemini Vision đang đọc ảnh..." else "Đang so khớp offline..."
+        val useDino = LocalVisionModel.isModelReady()
+        tvSubtitle.text = if (useDino) "DINOv2 đang đọc ảnh..." else "Đang so khớp local..."
         layoutGroups.removeAllViews()
         tileBadges.clear()
         tileContainers.clear()
@@ -119,17 +160,24 @@ class InboxActivity : Activity() {
 
         executor.execute {
             val screenshots = MediaHelper.scanScreenshots()
-            var modeLabel = "Offline"
-            val groups: List<Pair<String, List<File>>> = if (useAi && screenshots.isNotEmpty()) {
+            var modeLabel = "Local"
+            val groups: List<Pair<String, List<File>>> = if (useDino && screenshots.isNotEmpty()) {
                 try {
-                    val aiGroups = GeminiHelper.groupScreenshotsWithAi(this, screenshots)
-                    modeLabel = "Gemini AI"
-                    aiGroups.map { it.name to it.files }
+                    val dinoGroups = LocalVisionModel.groupByEmbeddings(screenshots) { done, total ->
+                        mainHandler.post {
+                            tvSubtitle.text = "DINOv2 đang phân tích $done/$total ảnh..."
+                        }
+                    }
+                    modeLabel = "DINOv2 AI"
+                    dinoGroups.mapIndexed { i, g ->
+                        val title = if (g.files.size > 1) "Nhóm ${i + 1} (${g.avgSimilarity}% giống)" else "Ảnh lẻ ${i + 1}"
+                        title to g.files
+                    }
                 } catch (e: Exception) {
                     mainHandler.post {
                         Toast.makeText(
                             this,
-                            "AI lỗi (${e.message}), chuyển sang offline",
+                            "DINOv2 lỗi (${e.message}), dùng bộ local nhẹ",
                             Toast.LENGTH_SHORT
                         ).show()
                     }
