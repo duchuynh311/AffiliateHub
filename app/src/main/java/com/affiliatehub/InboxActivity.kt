@@ -1,12 +1,14 @@
 package com.affiliatehub
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.widget.EditText
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
@@ -49,6 +51,7 @@ class InboxActivity : Activity() {
         btnClearSelection = findViewById(R.id.btnClearSelection)
 
         findViewById<Button>(R.id.btnInboxBack).setOnClickListener { finish() }
+        findViewById<Button>(R.id.btnAiKey).setOnClickListener { showAiKeyDialog() }
         findViewById<Button>(R.id.btnRescan).setOnClickListener { loadAndAnalyze() }
 
         btnClearSelection.setOnClickListener {
@@ -64,6 +67,7 @@ class InboxActivity : Activity() {
             createProductFromSelected()
         }
 
+        updateAiButtonLabel()
         loadAndAnalyze()
     }
 
@@ -72,8 +76,41 @@ class InboxActivity : Activity() {
         executor.shutdownNow()
     }
 
+    private fun updateAiButtonLabel() {
+        val btn = findViewById<Button>(R.id.btnAiKey)
+        if (GeminiHelper.hasApiKey(this)) {
+            btn.text = "AI ✓"
+            btn.setTextColor(getColor(R.color.accent))
+        } else {
+            btn.text = "Cài AI"
+            btn.setTextColor(getColor(R.color.text_secondary))
+        }
+    }
+
+    private fun showAiKeyDialog() {
+        val input = EditText(this).apply {
+            hint = "Dán Gemini API key..."
+            setText(GeminiHelper.getApiKey(this@InboxActivity))
+            setTextColor(getColor(R.color.text_primary))
+            setHintTextColor(getColor(R.color.text_secondary))
+            setPadding(36, 24, 36, 24)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Cấu hình Gemini Vision AI")
+            .setMessage("Dùng Gemini 2.0 Flash để đọc ảnh, gom đúng từng sản phẩm và tự đặt tên tiếng Việt. Để trống sẽ dùng bộ so khớp offline.")
+            .setView(input)
+            .setPositiveButton("Lưu & Quét") { _, _ ->
+                GeminiHelper.setApiKey(this, input.text.toString())
+                updateAiButtonLabel()
+                loadAndAnalyze()
+            }
+            .setNegativeButton("Đóng", null)
+            .show()
+    }
+
     private fun loadAndAnalyze() {
-        tvSubtitle.text = "Đang so khớp sản phẩm bằng AI mini..."
+        val useAi = GeminiHelper.hasApiKey(this)
+        tvSubtitle.text = if (useAi) "Gemini Vision đang đọc ảnh..." else "Đang so khớp offline..."
         layoutGroups.removeAllViews()
         tileBadges.clear()
         tileContainers.clear()
@@ -82,15 +119,42 @@ class InboxActivity : Activity() {
 
         executor.execute {
             val screenshots = MediaHelper.scanScreenshots()
-            val groups = ImageMatcher.groupByVisualSimilarity(screenshots)
+            var modeLabel = "Offline"
+            val groups: List<Pair<String, List<File>>> = if (useAi && screenshots.isNotEmpty()) {
+                try {
+                    val aiGroups = GeminiHelper.groupScreenshotsWithAi(this, screenshots)
+                    modeLabel = "Gemini AI"
+                    aiGroups.map { it.name to it.files }
+                } catch (e: Exception) {
+                    mainHandler.post {
+                        Toast.makeText(
+                            this,
+                            "AI lỗi (${e.message}), chuyển sang offline",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    ImageMatcher.groupByVisualSimilarity(screenshots).mapIndexed { i, g ->
+                        val title = if (g.files.size > 1) "Nhóm ${i + 1} (${g.avgSimilarity}% giống)" else "Ảnh lẻ ${i + 1}"
+                        title to g.files
+                    }
+                }
+            } else {
+                ImageMatcher.groupByVisualSimilarity(screenshots).mapIndexed { i, g ->
+                    val title = if (g.files.size > 1) "Nhóm ${i + 1} (${g.avgSimilarity}% giống)" else "Ảnh lẻ ${i + 1}"
+                    title to g.files
+                }
+            }
             mainHandler.post {
-                currentGroups = groups
-                renderGroups(groups, screenshots.size)
+                renderNamedGroups(groups, screenshots.size, modeLabel)
             }
         }
     }
 
-    private fun renderGroups(groups: List<ImageMatcher.SuggestedGroup>, totalFiles: Int) {
+    private fun renderNamedGroups(
+        groups: List<Pair<String, List<File>>>,
+        totalFiles: Int,
+        modeLabel: String
+    ) {
         layoutGroups.removeAllViews()
         tileBadges.clear()
         tileContainers.clear()
@@ -108,10 +172,9 @@ class InboxActivity : Activity() {
             return
         }
 
-        tvSubtitle.text = "$totalFiles ảnh → tự tách thành ${groups.size} nhóm gợi ý"
-        val timeFmt = SimpleDateFormat("HH:mm dd/MM", Locale.getDefault())
+        tvSubtitle.text = "$modeLabel · $totalFiles ảnh → ${groups.size} nhóm sản phẩm"
 
-        groups.forEachIndexed { idx, group ->
+        groups.forEach { (groupName, groupFiles) ->
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundResource(R.drawable.bg_card)
@@ -130,15 +193,8 @@ class InboxActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
             }
 
-            val firstTime = timeFmt.format(Date(group.files.first().lastModified()))
-            val title = if (group.files.size > 1) {
-                "Nhóm ${idx + 1} · ${group.files.size} ảnh (${group.avgSimilarity}% giống)"
-            } else {
-                "Ảnh lẻ ${idx + 1} · $firstTime"
-            }
-
             val tvTitle = TextView(this).apply {
-                text = title
+                text = "$groupName · ${groupFiles.size} ảnh"
                 setTextColor(getColor(R.color.text_primary))
                 textSize = 13f
                 setTypeface(null, android.graphics.Typeface.BOLD)
@@ -146,7 +202,7 @@ class InboxActivity : Activity() {
             }
             header.addView(tvTitle)
 
-            if (group.files.size > 1) {
+            if (groupFiles.size > 1) {
                 val btnPickGroup = Button(this).apply {
                     text = "Chọn nhóm"
                     isAllCaps = false
@@ -160,7 +216,7 @@ class InboxActivity : Activity() {
                     )
                     setOnClickListener {
                         selectedPaths.clear()
-                        group.files.forEach { selectedPaths.add(it.absolutePath) }
+                        groupFiles.forEach { selectedPaths.add(it.absolutePath) }
                         updateSelectionUi()
                     }
                 }
@@ -184,7 +240,7 @@ class InboxActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
             }
 
-            for (file in group.files) {
+            for (file in groupFiles) {
                 val path = file.absolutePath
                 val container = FrameLayout(this).apply {
                     layoutParams = LinearLayout.LayoutParams(dp(108), dp(140)).apply {
