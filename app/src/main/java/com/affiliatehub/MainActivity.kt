@@ -73,8 +73,12 @@ class MainActivity : Activity() {
             }
         }
 
-        bannerScreenshots.setOnClickListener { showScreenshotGroupsDialog() }
-        btnAddManual.setOnClickListener { showManualPickDialog() }
+        bannerScreenshots.setOnClickListener {
+            startActivity(Intent(this, InboxActivity::class.java))
+        }
+        btnAddManual.setOnClickListener {
+            startActivity(Intent(this, InboxActivity::class.java))
+        }
 
         listProducts.setOnItemClickListener { _, _, position, _ ->
             val product = adapter.getItem(position)
