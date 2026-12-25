@@ -8,16 +8,20 @@ import kotlin.math.abs
 import kotlin.math.min
 
 /**
- * Lightweight on-device visual similarity matcher (0 KB external model, runs in milliseconds).
- * Focuses on the center region of each screenshot (ignoring status bar / nav bar / app chrome)
- * and combines a perceptual difference hash (dHash) with a compact HSV color histogram.
+ * 100% Local / Offline visual similarity engine (no API key, no internet, 0 KB model bloat).
+ * Focuses on the center product region (ignoring status bar / nav bar / app chrome)
+ * and combines:
+ *  - HSV color histogram (40%)
+ *  - 3x3 spatial color layout grid (35%) — distinguishes same-color different products
+ *  - Perceptual difference hash dHash (25%) — captures angle & silhouette
  */
 object ImageMatcher {
 
     data class Signature(
         val file: File,
         val dHash: Long,
-        val hist: FloatArray
+        val hist: FloatArray,
+        val grid: FloatArray // 3x3 cells x 3 HSV channels = 27 floats
     )
 
     data class SuggestedGroup(
@@ -25,14 +29,15 @@ object ImageMatcher {
         val avgSimilarity: Int // 0..100
     )
 
-    private const val HIST_BINS = 48 // 16 hue + 16 sat + 16 val (compact, fast)
-    private const val DEFAULT_THRESHOLD = 0.68f // >= 68% similarity => likely same product
+    private const val HIST_BINS = 48
+    private const val GRID_SIZE = 3
+    private const val GRID_LEN = GRID_SIZE * GRID_SIZE * 3
+    private const val DEFAULT_THRESHOLD = 0.72f
 
     fun computeSignature(file: File): Signature? {
         if (!file.exists()) return null
         val bmp = decodeSmall(file.absolutePath, 160) ?: return null
         return try {
-            // Crop center area to ignore status bar, nav bar, and UI buttons
             val xStart = (bmp.width * 0.12f).toInt()
             val yStart = (bmp.height * 0.16f).toInt()
             val cw = (bmp.width * 0.76f).toInt().coerceAtLeast(16)
@@ -47,9 +52,10 @@ object ImageMatcher {
 
             val dHash = computeDHash(cropped)
             val hist = computeHsvHist(cropped)
+            val grid = computeSpatialGrid(cropped)
             if (cropped != bmp) cropped.recycle()
             bmp.recycle()
-            Signature(file, dHash, hist)
+            Signature(file, dHash, hist, grid)
         } catch (_: Exception) {
             try {
                 bmp.recycle()
@@ -59,29 +65,28 @@ object ImageMatcher {
         }
     }
 
-    /**
-     * Returns similarity score between 0f and 1f.
-     */
     fun similarity(a: Signature, b: Signature): Float {
-        // 1. Histogram cosine/intersection similarity (strong for product colors/background)
+        // 1. HSV histogram intersection
         var inter = 0f
         for (i in 0 until HIST_BINS) {
             inter += min(a.hist[i], b.hist[i])
         }
-        // Normalize because we have 3 normalized channels (H, S, V) summing to 3.0
         val histSim = (inter / 3f).coerceIn(0f, 1f)
 
-        // 2. dHash similarity (strong for exact/similar layout & angles)
+        // 2. 3x3 spatial color layout similarity
+        var gridDiff = 0f
+        for (i in 0 until GRID_LEN) {
+            gridDiff += abs(a.grid[i] - b.grid[i])
+        }
+        val gridSim = (1f - (gridDiff / GRID_LEN)).coerceIn(0f, 1f)
+
+        // 3. dHash similarity
         val dist = java.lang.Long.bitCount(a.dHash xor b.dHash)
         val hashSim = (1f - dist / 64f).coerceIn(0f, 1f)
 
-        // Weighted blend: color/content histogram carries more weight for different angles of same product
-        return (histSim * 0.72f + hashSim * 0.28f).coerceIn(0f, 1f)
+        return (histSim * 0.40f + gridSim * 0.35f + hashSim * 0.25f).coerceIn(0f, 1f)
     }
 
-    /**
-     * Groups screenshots by visual similarity (NOT blindly by time!).
-     */
     fun groupByVisualSimilarity(
         files: List<File>,
         threshold: Float = DEFAULT_THRESHOLD
@@ -114,6 +119,23 @@ object ImageMatcher {
         return groups
     }
 
+    private fun computeSpatialGrid(bmp: Bitmap): FloatArray {
+        val grid = FloatArray(GRID_LEN)
+        val small = Bitmap.createScaledBitmap(bmp, GRID_SIZE, GRID_SIZE, true)
+        val hsv = FloatArray(3)
+        var idx = 0
+        for (y in 0 until GRID_SIZE) {
+            for (x in 0 until GRID_SIZE) {
+                Color.colorToHSV(small.getPixel(x, y), hsv)
+                grid[idx++] = hsv[0] / 360f
+                grid[idx++] = hsv[1]
+                grid[idx++] = hsv[2]
+            }
+        }
+        small.recycle()
+        return grid
+    }
+
     private fun computeDHash(bmp: Bitmap): Long {
         val scaled = Bitmap.createScaledBitmap(bmp, 9, 8, true)
         var hash = 0L
@@ -144,8 +166,7 @@ object ImageMatcher {
         val step = if (pixels.size > 16000) 2 else 1
         var idx = 0
         while (idx < pixels.size) {
-            val c = pixels[idx]
-            Color.colorToHSV(c, hsv)
+            Color.colorToHSV(pixels[idx], hsv)
             val hBin = ((hsv[0] / 360f) * 16f).toInt().coerceIn(0, 15)
             val sBin = (hsv[1] * 16f).toInt().coerceIn(0, 15)
             val vBin = (hsv[2] * 16f).toInt().coerceIn(0, 15)
